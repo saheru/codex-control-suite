@@ -11,7 +11,9 @@ const {
   extractUsageWindows,
   inferThreadStatus,
   findCodex,
-  readAuthFingerprint
+  readAuthFingerprint,
+  prepareSharedAccount,
+  writeAccountMarker
 } = require("../com.tlm.codex-control.sdPlugin/plugin/codex-client");
 const {
   ClaudeClient,
@@ -282,12 +284,61 @@ test("Codex client restarts and clears cached account data after account switch"
   assert.equal(await client.ensureCurrentAccount(), false);
 });
 
+test("shared Codex server account marker serializes cross-client restarts", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vibe-codex-marker-"));
+  const marker = path.join(dir, "shared.account");
+  const transport = { clientUrl: "https://not-a-local-websocket.invalid" };
+
+  const first = await prepareSharedAccount(transport, "account-a", marker);
+  assert.ok(first);
+  writeAccountMarker(marker, "account-a");
+  first.release();
+  assert.equal(await prepareSharedAccount(transport, "account-a", marker), null);
+
+  const switched = await prepareSharedAccount(transport, "account-b", marker);
+  assert.ok(switched);
+  writeAccountMarker(marker, "account-b");
+  switched.release();
+  assert.equal(fs.readFileSync(marker, "utf8").trim(), "account-b");
+});
+
 test("Codex thread events trigger the near-real-time refresh callback", () => {
   let events = 0;
   const client = new CodexClient({ codexPath: process.execPath, onThreadEvent: () => { events += 1; } });
   client.onLine(JSON.stringify({ method: "thread/status/changed", params: { threadId: "thread-1" } }));
   client.onLine(JSON.stringify({ method: "account/rateLimits/updated", params: {} }));
   assert.equal(events, 1);
+});
+
+test("Codex task refresh survives an independent config-layer failure", async () => {
+  const client = new CodexClient({ codexPath: process.execPath });
+  client.ready = true;
+  client.config = { model: "last-known-model" };
+  client.request = async method => {
+    if (method === "thread/list") {
+      return {
+        data: [{
+          id: "new-cli-thread",
+          parentThreadId: null,
+          path: null,
+          source: "cli",
+          status: { type: "idle" }
+        }]
+      };
+    }
+    if (method === "config/read") {
+      throw new Error("failed to resolve feature override precedence: Operation not permitted");
+    }
+    throw new Error(`unexpected request: ${method}`);
+  };
+
+  const snapshot = await client.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(snapshot.threads[0].id, "new-cli-thread");
+  assert.equal(snapshot.threads[0].displayStatus.type, "idle");
+  assert.equal(snapshot.config.model, "last-known-model");
+  assert.match(client.lastConfigError, /Operation not permitted/);
 });
 
 test("thread status is inferred from persisted task events", () => {

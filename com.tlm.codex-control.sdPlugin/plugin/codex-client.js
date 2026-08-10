@@ -29,10 +29,13 @@ class CodexClient {
     this.ready = false;
     this.models = [];
     this.config = {};
+    this.configRefresh = null;
+    this.lastConfigError = null;
     this.threads = [];
     this.rateLimits = null;
     this.onThreadEvent = options.onThreadEvent || null;
     this.preferSharedServer = options.preferSharedServer !== false;
+    this.sharedAccountMarker = options.sharedAccountMarker || defaultSharedAccountMarker();
   }
 
   async start() {
@@ -65,44 +68,54 @@ class CodexClient {
 
   async startSharedProcess() {
     const transport = sharedTransport();
+    const accountLease = await prepareSharedAccount(
+      transport,
+      this.authFingerprint,
+      this.sharedAccountMarker
+    );
     let socket;
     try {
-      socket = await connectWebSocket(transport.clientUrl);
-    } catch {
-      if (transport.socketPath) {
-        try { fs.unlinkSync(transport.socketPath); } catch (error) {
-          if (error?.code !== "ENOENT") throw error;
+      try {
+        socket = await connectWebSocket(transport.clientUrl);
+      } catch {
+        if (transport.socketPath) {
+          try { fs.unlinkSync(transport.socketPath); } catch (error) {
+            if (error?.code !== "ENOENT") throw error;
+          }
         }
+        const host = spawn(this.codexPath, ["app-server", "--listen", transport.listenUrl], {
+          stdio: "ignore",
+          env: process.env,
+          detached: true,
+          windowsHide: true
+        });
+        // `connectWebSocket` below reports startup failures through the normal
+        // fallback path. Consume the child error so an invalid custom Codex path
+        // cannot become an uncaught EventEmitter error.
+        host.on("error", () => {});
+        host.unref();
+        socket = await retry(() => connectWebSocket(transport.clientUrl), 80, 50);
       }
-      const host = spawn(this.codexPath, ["app-server", "--listen", transport.listenUrl], {
-        stdio: "ignore",
-        env: process.env,
-        detached: true,
-        windowsHide: true
-      });
-      // `connectWebSocket` below reports startup failures through the normal
-      // fallback path. Consume the child error so an invalid custom Codex path
-      // cannot become an uncaught EventEmitter error.
-      host.on("error", () => {});
-      host.unref();
-      socket = await retry(() => connectWebSocket(transport.clientUrl), 80, 50);
-    }
 
-    this.socket = socket;
-    this.sharedTransport = transport;
-    socket.on("message", data => this.onLine(data.toString()));
-    socket.on("error", error => {
-      if (this.socket === socket) log.error("Codex shared app-server socket", error);
-    });
-    socket.on("close", () => {
-      if (this.socket !== socket) return;
-      const error = new Error("Codex shared app-server disconnected");
-      this.socket = null;
-      this.sharedTransport = null;
-      this.ready = false;
-      this.failAll(error);
-    });
-    await this.initialize();
+      this.socket = socket;
+      this.sharedTransport = transport;
+      socket.on("message", data => this.onLine(data.toString()));
+      socket.on("error", error => {
+        if (this.socket === socket) log.error("Codex shared app-server socket", error);
+      });
+      socket.on("close", () => {
+        if (this.socket !== socket) return;
+        const error = new Error("Codex shared app-server disconnected");
+        this.socket = null;
+        this.sharedTransport = null;
+        this.ready = false;
+        this.failAll(error);
+      });
+      await this.initialize();
+      if (accountLease) writeAccountMarker(this.sharedAccountMarker, accountLease.fingerprint);
+    } finally {
+      accountLease?.release();
+    }
   }
 
   async startStdioProcess() {
@@ -218,12 +231,33 @@ class CodexClient {
   }
 
   async refreshStatic() {
-    const [modelResult, configResult] = await Promise.all([
-      this.request("model/list", { limit: 100, includeHidden: false }),
-      this.request("config/read", { includeLayers: false })
-    ]);
+    const modelResult = await this.request("model/list", { limit: 100, includeHidden: false });
     this.models = (modelResult.data || []).filter(model => !model.hidden);
-    this.config = configResult.config || {};
+    // Config layers may be temporarily unreadable even though the state DB and
+    // task list are healthy. Do not make startup or task discovery depend on it.
+    void this.refreshConfig();
+  }
+
+  refreshConfig() {
+    if (this.configRefresh) return this.configRefresh;
+    this.configRefresh = (async () => {
+      try {
+        const result = await this.request("config/read", { includeLayers: false });
+        this.config = result.config || {};
+        this.lastConfigError = null;
+        return true;
+      } catch (error) {
+        const message = error?.message || String(error);
+        if (message !== this.lastConfigError) {
+          log.info("Codex config unavailable; keeping last known settings", message);
+        }
+        this.lastConfigError = message;
+        return false;
+      } finally {
+        this.configRefresh = null;
+      }
+    })();
+    return this.configRefresh;
   }
 
   async ensureCurrentAccount() {
@@ -231,7 +265,9 @@ class CodexClient {
     if (this.accountTransition) return this.accountTransition;
 
     const nextFingerprint = readAuthFingerprint(this.authPath);
-    if (nextFingerprint !== this.authFingerprint) {
+    const sharedAccountIsStale = Boolean(this.sharedTransport)
+      && readAccountMarker(this.sharedAccountMarker) !== nextFingerprint;
+    if (nextFingerprint !== this.authFingerprint || sharedAccountIsStale) {
       this.accountTransition = (async () => {
         log.info("Codex account changed; restarting app-server");
         this.clearAccountCaches();
@@ -259,27 +295,27 @@ class CodexClient {
   clearAccountCaches() {
     this.models = [];
     this.config = {};
+    this.lastConfigError = null;
     this.threads = [];
     this.rateLimits = null;
   }
 
   async refresh() {
     await this.ensureCurrentAccount();
-    const [threadResult, configResult] = await Promise.all([
-      this.request("thread/list", {
-        limit: 16,
-        sortKey: "updated_at",
-        sortDirection: "desc",
-        archived: false,
-        useStateDbOnly: true
-      }),
-      this.request("config/read", { includeLayers: false })
-    ]);
+    const threadResult = await this.request("thread/list", {
+      limit: 16,
+      sortKey: "updated_at",
+      sortDirection: "desc",
+      archived: false,
+      useStateDbOnly: true
+    });
     this.threads = (threadResult.data || []).filter(thread => !thread.parentThreadId).map(thread => ({
       ...thread,
       displayStatus: inferThreadStatus(thread)
     }));
-    this.config = configResult.config || {};
+    // Refresh settings independently so a config-layer error cannot suppress a
+    // valid task-list update. The next device render will pick up the result.
+    void this.refreshConfig();
     return this.snapshot();
   }
 
@@ -490,6 +526,11 @@ function defaultAuthPath() {
   return path.join(codexHome, "auth.json");
 }
 
+function defaultSharedAccountMarker() {
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  return path.join(codexHome, "vibe-shared-app-server.account");
+}
+
 function readAuthFingerprint(authPath = defaultAuthPath()) {
   try {
     const auth = JSON.parse(fs.readFileSync(authPath, "utf8"));
@@ -498,11 +539,9 @@ function readAuthFingerprint(authPath = defaultAuthPath()) {
       || auth.chatgpt_account_id
       || null;
     const apiKey = typeof auth.OPENAI_API_KEY === "string" ? auth.OPENAI_API_KEY : null;
-    return JSON.stringify({
-      authMode: auth.auth_mode || null,
-      accountId,
-      apiKey: apiKey ? createHash("sha256").update(apiKey).digest("hex") : null
-    });
+    return createHash("sha256")
+      .update(`${auth.auth_mode || ""}\n${accountId || ""}\n${apiKey || ""}`)
+      .digest("hex");
   } catch (error) {
     if (error?.code === "ENOENT") return "missing";
     try {
@@ -512,6 +551,117 @@ function readAuthFingerprint(authPath = defaultAuthPath()) {
       return "missing";
     }
   }
+}
+
+async function prepareSharedAccount(transport, fingerprint, markerPath) {
+  if (readAccountMarker(markerPath) === fingerprint) return null;
+  const lockPath = `${markerPath}.lock`;
+  const release = await acquireFileLock(lockPath, markerPath, fingerprint);
+  if (!release) return null;
+  if (readAccountMarker(markerPath) === fingerprint) {
+    release();
+    return null;
+  }
+  try {
+    await terminateSharedServer(transport.clientUrl);
+    return { release, fingerprint };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+function readAccountMarker(markerPath) {
+  try { return fs.readFileSync(markerPath, "utf8").trim(); } catch { return ""; }
+}
+
+function writeAccountMarker(markerPath, fingerprint) {
+  fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+  const temporary = `${markerPath}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, `${fingerprint}\n`, { mode: 0o600 });
+  fs.renameSync(temporary, markerPath);
+}
+
+async function acquireFileLock(lockPath, markerPath, fingerprint) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeFileSync(fd, `${process.pid}\n`);
+      return () => {
+        try { fs.closeSync(fd); } catch {}
+        try { fs.unlinkSync(lockPath); } catch {}
+      };
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      if (readAccountMarker(markerPath) === fingerprint) return null;
+      try {
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > 15000) fs.unlinkSync(lockPath);
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  throw new Error("Timed out waiting to synchronize the Codex account");
+}
+
+async function terminateSharedServer(endpoint) {
+  let url;
+  try { url = new URL(endpoint); } catch { return; }
+  if (url.protocol !== "ws:" || !["127.0.0.1", "localhost", "[::1]", "::1"].includes(url.hostname)) return;
+  const port = Number(url.port || 80);
+  const pids = listenerPids(port);
+  let terminated = 0;
+  for (const pid of pids) {
+    if (!isCodexAppServer(pid)) continue;
+    terminated += 1;
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
+    } else {
+      try { process.kill(pid, "SIGTERM"); } catch (error) {
+        if (error?.code !== "ESRCH") throw error;
+      }
+    }
+  }
+  if (terminated) {
+    await retryUntil(async () => !(await endpointIsOpen(endpoint)), 40, 50);
+  }
+}
+
+function listenerPids(port) {
+  if (process.platform === "win32") {
+    const script = `(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction SilentlyContinue).OwningProcess`;
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true });
+    return [...new Set(String(result.stdout || "").match(/\d+/g) || [])].map(Number);
+  }
+  const result = spawnSync("/usr/sbin/lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf8" });
+  return [...new Set(String(result.stdout || "").match(/\d+/g) || [])].map(Number);
+}
+
+function isCodexAppServer(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  let command = "";
+  if (process.platform === "win32") {
+    const script = `(Get-CimInstance Win32_Process -Filter \"ProcessId=${pid}\").CommandLine`;
+    command = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true }).stdout || "";
+  } else {
+    command = spawnSync("/bin/ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" }).stdout || "";
+  }
+  return /codex/i.test(command) && /app-server/i.test(command);
+}
+
+function endpointIsOpen(endpoint) {
+  return connectWebSocket(endpoint).then(socket => {
+    try { socket.terminate(); } catch {}
+    return true;
+  }, () => false);
+}
+
+async function retryUntil(predicate, attempts, delayMs) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (await predicate()) return true;
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
+  return false;
 }
 
 function inferThreadStatus(thread) {
@@ -648,5 +798,7 @@ module.exports = {
   extractUsageWindows,
   inferThreadStatus,
   findCodex,
-  readAuthFingerprint
+  readAuthFingerprint,
+  prepareSharedAccount,
+  writeAccountMarker
 };

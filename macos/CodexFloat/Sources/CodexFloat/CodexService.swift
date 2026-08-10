@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import Darwin
 import Foundation
 
 @MainActor
@@ -30,6 +32,7 @@ final class CodexService: ObservableObject {
     private var taskTimer: Timer?
     private var usageTimer: Timer?
     private var staticTimer: Timer?
+    private var accountTimer: Timer?
     private var claudeTimer: Timer?
     private var reconnectTimer: Timer?
     private var eventRefreshTimer: Timer?
@@ -44,6 +47,7 @@ final class CodexService: ObservableObject {
     private var selectedCodexThreadID: String?
     private var currentModelID: String?
     private var currentPermissionIndex = 1
+    private var authFingerprint = CodexService.readAuthFingerprint()
     private let permissions = [
         (name: "只读", short: "READ", sandbox: "read-only", approval: "untrusted"),
         (name: "工作区", short: "AUTO", sandbox: "workspace-write", approval: "on-request"),
@@ -55,6 +59,11 @@ final class CodexService: ObservableObject {
     func start() {
         shouldRun = true
         startClaudeMonitoring()
+        if accountTimer == nil {
+            accountTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.checkCodexAccount() }
+            }
+        }
         guard process == nil, webSocket == nil, !isStartingCodex else { return }
         reconnectTimer?.invalidate()
         reconnectTimer = nil
@@ -64,12 +73,19 @@ final class CodexService: ObservableObject {
 
     private func startCodexConnection() async {
         defer { isStartingCodex = false }
+        var accountLease: SharedAccountLease?
         do {
+            accountLease = try await prepareSharedAccount()
             try launchSharedHost()
             var lastError: Error?
             for _ in 0..<30 {
                 do {
                     try await connectSharedServer()
+                    if let accountLease {
+                        try writeAccountMarker(accountLease.fingerprint)
+                        accountLease.release()
+                    }
+                    authFingerprint = Self.readAuthFingerprint()
                     return
                 } catch {
                     lastError = error
@@ -79,6 +95,7 @@ final class CodexService: ObservableObject {
             }
             throw lastError ?? ServiceError.message("共享 Codex App Server 启动超时")
         } catch {
+            accountLease?.release()
             // Older Codex builds without WebSocket transport keep the original
             // stdio behavior; immediate per-thread switching is then disabled.
             startStdioServer()
@@ -211,8 +228,10 @@ final class CodexService: ObservableObject {
         reconnectTimer = nil
         stopCodexTimers()
         claudeTimer?.invalidate()
+        accountTimer?.invalidate()
         eventRefreshTimer?.invalidate()
         claudeTimer = nil
+        accountTimer = nil
         eventRefreshTimer = nil
         closeWebSocket()
         process?.terminate()
@@ -348,6 +367,37 @@ final class CodexService: ObservableObject {
         refreshUsage()
         refreshStatic()
         refreshClaude()
+    }
+
+    private func checkCodexAccount() {
+        guard !isStartingCodex else { return }
+        let fingerprint = Self.readAuthFingerprint()
+        let sharedAccountIsStale = webSocket != nil
+            && readAccountMarker(sharedAccountMarkerURL) != fingerprint
+        guard fingerprint != authFingerprint || sharedAccountIsStale else { return }
+        authFingerprint = fingerprint
+
+        // A shared app-server keeps the account that was active when it was
+        // launched. Reconnect through the cross-client marker/lock so the
+        // plugin and native apps all move to the new account exactly once.
+        fiveHourUsage = nil
+        weeklyUsage = nil
+        models = []
+        codexTasks = []
+        mergeTasks()
+        stopCodexTimers()
+        connected = false
+        closeWebSocket()
+        process?.terminate()
+        process = nil
+        stdin = nil
+        for callback in pending.values {
+            callback(.failure(ServiceError.message("Codex 账号已切换")))
+        }
+        pending.removeAll()
+        guard shouldRun else { return }
+        isStartingCodex = true
+        Task { await startCodexConnection() }
     }
 
     func cycleClaudeModel(_ direction: Int = 1) {
@@ -829,6 +879,137 @@ final class CodexService: ObservableObject {
         }
     }
 
+    private var sharedAccountMarkerURL: URL {
+        let environment = ProcessInfo.processInfo.environment
+        let codexHome = environment["CODEX_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+        return codexHome.appendingPathComponent("vibe-shared-app-server.account")
+    }
+
+    private func prepareSharedAccount() async throws -> SharedAccountLease? {
+        let fingerprint = Self.readAuthFingerprint()
+        let marker = sharedAccountMarkerURL
+        if readAccountMarker(marker) == fingerprint { return nil }
+
+        try FileManager.default.createDirectory(
+            at: marker.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let lock = marker.appendingPathExtension("lock")
+        for _ in 0..<100 {
+            let descriptor = open(lock.path, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR)
+            if descriptor >= 0 {
+                let lease = SharedAccountLease(url: lock, descriptor: descriptor, fingerprint: fingerprint)
+                let owner = "\(ProcessInfo.processInfo.processIdentifier)\n"
+                owner.withCString { pointer in
+                    _ = Darwin.write(descriptor, pointer, strlen(pointer))
+                }
+                if readAccountMarker(marker) == fingerprint {
+                    lease.release()
+                    return nil
+                }
+                do {
+                    try await terminateSharedServer()
+                    return lease
+                } catch {
+                    lease.release()
+                    throw error
+                }
+            }
+            if errno != EEXIST {
+                throw ServiceError.message("无法锁定 Codex 账号同步状态")
+            }
+            if readAccountMarker(marker) == fingerprint { return nil }
+            if let attributes = try? FileManager.default.attributesOfItem(atPath: lock.path),
+               let modified = attributes[.modificationDate] as? Date,
+               Date().timeIntervalSince(modified) > 15 {
+                try? FileManager.default.removeItem(at: lock)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw ServiceError.message("等待 Codex 账号同步超时")
+    }
+
+    private func readAccountMarker(_ url: URL) -> String {
+        (try? String(contentsOf: url, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private func writeAccountMarker(_ fingerprint: String) throws {
+        let marker = sharedAccountMarkerURL
+        try "\(fingerprint)\n".write(to: marker, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(S_IRUSR | S_IWUSR))],
+            ofItemAtPath: marker.path
+        )
+    }
+
+    private func terminateSharedServer() async throws {
+        guard let components = URLComponents(string: sharedEndpoint),
+              components.scheme == "ws",
+              let host = components.host,
+              ["127.0.0.1", "localhost", "::1"].contains(host),
+              let port = components.port else { return }
+
+        let ids = runCommand(
+            "/usr/sbin/lsof",
+            ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]
+        ).split(whereSeparator: \.isNewline).compactMap { Int32($0) }
+        var terminated = false
+        for id in Set(ids) where id != ProcessInfo.processInfo.processIdentifier {
+            let command = runCommand("/bin/ps", ["-p", "\(id)", "-o", "command="])
+            guard command.localizedCaseInsensitiveContains("codex"),
+                  command.localizedCaseInsensitiveContains("app-server") else { continue }
+            if Darwin.kill(id, SIGTERM) == 0 || errno == ESRCH { terminated = true }
+        }
+        if terminated {
+            for _ in 0..<40 {
+                let listeners = runCommand(
+                    "/usr/sbin/lsof",
+                    ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-t"]
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                if listeners.isEmpty { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
+    private func runCommand(_ executable: String, _ arguments: [String]) -> String {
+        let task = Process()
+        let output = Pipe()
+        task.executableURL = URL(fileURLWithPath: executable)
+        task.arguments = arguments
+        task.standardOutput = output
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            task.waitUntilExit()
+            return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        } catch {
+            return ""
+        }
+    }
+
+    private static func readAuthFingerprint() -> String {
+        let environment = ProcessInfo.processInfo.environment
+        let codexHome = environment["CODEX_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+        let authURL = codexHome.appendingPathComponent("auth.json")
+        guard let data = try? Data(contentsOf: authURL),
+              let auth = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return FileManager.default.fileExists(atPath: authURL.path) ? "invalid" : "missing"
+        }
+        let tokens = auth["tokens"] as? [String: Any]
+        let accountID = tokens?["account_id"] as? String
+            ?? auth["account_id"] as? String
+            ?? auth["chatgpt_account_id"] as? String
+            ?? ""
+        let mode = auth["auth_mode"] as? String ?? ""
+        let apiKey = auth["OPENAI_API_KEY"] as? String ?? ""
+        let digest = SHA256.hash(data: Data("\(mode)\n\(accountID)\n\(apiKey)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     private func codexEnvironment(executable: String) -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -863,6 +1044,27 @@ final class CodexService: ObservableObject {
         }
         throw ServiceError.message("找不到 Codex CLI")
     }
+}
+
+private final class SharedAccountLease {
+    let fingerprint: String
+    private let url: URL
+    private var descriptor: Int32
+
+    init(url: URL, descriptor: Int32, fingerprint: String) {
+        self.url = url
+        self.descriptor = descriptor
+        self.fingerprint = fingerprint
+    }
+
+    func release() {
+        guard descriptor >= 0 else { return }
+        Darwin.close(descriptor)
+        descriptor = -1
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    deinit { release() }
 }
 
 enum ServiceError: LocalizedError {
